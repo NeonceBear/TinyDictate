@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TinyDictate</string>
+    <string name="accessibility_service_label">TinyDictate Auto-Type</string>
+    <string name="accessibility_service_desc">Inserts offline TinyASR voice dictation text into any focused text box across all keyboards.</string>
+    <string name="recognition_service_label">TinyDictate (Offline)</string>
+    <string name="notification_channel_name">TinyDictate Floating Mic</string>
+</resources>
