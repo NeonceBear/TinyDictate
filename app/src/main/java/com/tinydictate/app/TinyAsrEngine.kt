@@ -11,6 +11,7 @@ import android.util.Log
 import org.json.JSONArray
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class TinyAsrEngine private constructor(private val appContext: Context) {
 
@@ -18,38 +19,60 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
         fun onStateChanged(recording: Boolean, lang: String) {}
         fun onPartial(text: String) {}
         fun onCommit(text: String) {}
+        fun onEndOfTurn() {}
         fun onFinished(fullText: String) {}
         fun onError(message: String) {}
     }
+
+    private class SessionState(
+        val id: Long,
+        val lang: String,
+        val listener: Listener,
+        val active: AtomicBoolean = AtomicBoolean(true)
+    )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "TinyASR-Worker").apply { priority = Thread.MAX_PRIORITY }
     }
 
-    private val isRecording = AtomicBoolean(false)
+    private val sessionSeq = AtomicLong(0L)
+
+    @Volatile
+    private var currentSession: SessionState? = null
 
     // Guarded strictly by worker thread
     private var loadedLang: String? = null
     private var modelPtr: Long = 0L
 
-    @Volatile
-    private var activeListener: Listener? = null
-
-    fun isListening(): Boolean = isRecording.get()
+    fun isListening(): Boolean = currentSession?.active?.get() == true
 
     @SuppressLint("MissingPermission")
-    fun startListening(lang: String, listener: Listener) {
-        if (isRecording.getAndSet(true)) {
-            stopListening()
-            isRecording.set(true)
-        }
-        activeListener = listener
-
+    fun startListening(lang: String, listener: Listener, autoStopOnEou: Boolean = true) {
         val normalizedLang = if (lang == DictationPrefs.LANG_HI) DictationPrefs.LANG_HI else DictationPrefs.LANG_EN
-        mainHandler.post { listener.onStateChanged(true, normalizedLang) }
+
+        // Cancel any previous session cleanly (preemption / rapid double-tap safety)
+        val prev = currentSession
+        val myId = sessionSeq.incrementAndGet()
+        val state = SessionState(id = myId, lang = normalizedLang, listener = listener)
+        currentSession = state
+
+        if (prev != null) {
+            prev.active.set(false)
+            mainHandler.post { prev.listener.onStateChanged(false, prev.lang) }
+        }
+
+        mainHandler.post {
+            if (isCurrent(state)) {
+                listener.onStateChanged(true, normalizedLang)
+            }
+        }
 
         worker.execute {
+            if (!state.active.get() || sessionSeq.get() != state.id) {
+                return@execute
+            }
+
             var sessionPtr = 0L
             var recorder: AudioRecord? = null
             val committedBuilder = StringBuilder()
@@ -57,6 +80,10 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
             try {
                 ModelManager.ensureModelsExtracted(appContext)
                 ensureModelLoaded(normalizedLang)
+
+                if (!state.active.get() || sessionSeq.get() != state.id) {
+                    return@execute
+                }
 
                 sessionPtr = TinyAsrNative.nativeSessionNew(
                     modelPtr = modelPtr,
@@ -95,7 +122,7 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
                 val pcmShort = ShortArray(chunkSamples)
                 val pcmFloat = FloatArray(chunkSamples)
 
-                while (isRecording.get()) {
+                while (state.active.get() && sessionSeq.get() == state.id) {
                     val read = recorder.read(pcmShort, 0, chunkSamples)
                     if (read > 0) {
                         for (i in 0 until read) {
@@ -103,7 +130,16 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
                         }
                         val json = TinyAsrNative.nativeSessionPush(sessionPtr, pcmFloat, read)
                         if (!json.isNullOrEmpty()) {
-                            handleEventsJson(json, committedBuilder, listener)
+                            val sawEou = handleEventsJson(json, committedBuilder, state)
+                            if (autoStopOnEou && sawEou) {
+                                state.active.set(false)
+                                mainHandler.post {
+                                    if (sessionSeq.get() == state.id) {
+                                        state.listener.onEndOfTurn()
+                                    }
+                                }
+                                break
+                            }
                         }
                     } else if (read < 0) {
                         Log.w(TAG, "AudioRecord read error: $read")
@@ -111,20 +147,29 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
                     }
                 }
 
-                // Flush remaining audio with final full-context pass
-                val finishJson = TinyAsrNative.nativeSessionFinish(sessionPtr)
-                if (!finishJson.isNullOrEmpty()) {
-                    handleEventsJson(finishJson, committedBuilder, listener)
+                // Flush remaining audio with final full-context pass if this session wasn't preempted
+                if (sessionSeq.get() == state.id) {
+                    val finishJson = TinyAsrNative.nativeSessionFinish(sessionPtr)
+                    if (!finishJson.isNullOrEmpty()) {
+                        handleEventsJson(finishJson, committedBuilder, state)
+                    }
+                    val full = committedBuilder.toString().trim()
+                    mainHandler.post {
+                        if (sessionSeq.get() == state.id) {
+                            state.listener.onFinished(full)
+                        }
+                    }
                 }
-
-                val full = committedBuilder.toString().trim()
-                mainHandler.post { listener.onFinished(full) }
             } catch (t: Throwable) {
                 Log.e(TAG, "Dictation error", t)
                 val msg = t.message ?: "Offline speech recognition error"
-                mainHandler.post { listener.onError(msg) }
+                mainHandler.post {
+                    if (sessionSeq.get() == state.id) {
+                        state.listener.onError(msg)
+                    }
+                }
             } finally {
-                isRecording.set(false)
+                state.active.set(false)
                 try {
                     recorder?.stop()
                 } catch (_: Throwable) {
@@ -136,13 +181,17 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
                 if (sessionPtr != 0L) {
                     TinyAsrNative.nativeSessionFree(sessionPtr)
                 }
-                mainHandler.post { listener.onStateChanged(false, normalizedLang) }
+                // Only clear currentSession / emit idle if we are STILL the active generation
+                if (currentSession === state) {
+                    currentSession = null
+                    mainHandler.post { state.listener.onStateChanged(false, normalizedLang) }
+                }
             }
         }
     }
 
     fun stopListening() {
-        isRecording.set(false)
+        currentSession?.active?.set(false)
     }
 
     fun preloadModel(lang: String, onDone: ((Result<Unit>) -> Unit)? = null) {
@@ -156,6 +205,10 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
                 onDone?.let { cb -> mainHandler.post { cb(Result.failure(t)) } }
             }
         }
+    }
+
+    private fun isCurrent(state: SessionState): Boolean {
+        return sessionSeq.get() == state.id && state.active.get()
     }
 
     private fun ensureModelLoaded(lang: String) {
@@ -182,11 +235,15 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
         loadedLang = lang
     }
 
+    /**
+     * Returns true if a strong end-of-turn (EOU p > 0.5) event was observed.
+     */
     private fun handleEventsJson(
         json: String,
         committedBuilder: StringBuilder,
-        listener: Listener
-    ) {
+        state: SessionState
+    ): Boolean {
+        var endOfTurn = false
         try {
             val events = JSONArray(json)
             for (i in 0 until events.length()) {
@@ -196,7 +253,11 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
                         val text = extractWordsText(ev.optJSONArray("words"))
                         if (text.isNotEmpty()) {
                             appendWithSpace(committedBuilder, text)
-                            mainHandler.post { listener.onCommit(text) }
+                            mainHandler.post {
+                                if (sessionSeq.get() == state.id) {
+                                    state.listener.onCommit(text)
+                                }
+                            }
                         }
                     }
                     "replace" -> {
@@ -204,7 +265,11 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
                         if (text.isNotEmpty()) {
                             committedBuilder.clear()
                             committedBuilder.append(text)
-                            mainHandler.post { listener.onPartial(text) }
+                            mainHandler.post {
+                                if (sessionSeq.get() == state.id) {
+                                    state.listener.onPartial(text)
+                                }
+                            }
                         }
                     }
                     "partial" -> {
@@ -214,7 +279,17 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
                             .filter { it.isNotEmpty() }
                             .joinToString(" ")
                         if (combined.isNotEmpty()) {
-                            mainHandler.post { listener.onPartial(combined) }
+                            mainHandler.post {
+                                if (isCurrent(state)) {
+                                    state.listener.onPartial(combined)
+                                }
+                            }
+                        }
+                    }
+                    "eou" -> {
+                        val p = ev.optDouble("p", 0.0)
+                        if (p > 0.5) {
+                            endOfTurn = true
                         }
                     }
                 }
@@ -222,6 +297,7 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to parse TinyASR JSON event", t)
         }
+        return endOfTurn
     }
 
     private fun extractWordsText(words: JSONArray?): String {

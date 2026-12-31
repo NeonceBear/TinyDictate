@@ -33,6 +33,9 @@ class FloatingMicService : Service() {
     private lateinit var engine: TinyAsrEngine
     private lateinit var params: WindowManager.LayoutParams
 
+    @Volatile
+    private var activeTarget: DictationAccessibilityService.TargetWindow? = null
+
     private val engineListener = object : TinyAsrEngine.Listener {
         override fun onStateChanged(recording: Boolean, lang: String) {
             updateMicAppearance(recording, lang)
@@ -47,14 +50,35 @@ class FloatingMicService : Service() {
         }
 
         override fun onCommit(text: String) {
-            val inserted = DictationAccessibilityService.insertText(this@FloatingMicService, text)
-            if (!inserted) {
-                Toast.makeText(
-                    this@FloatingMicService,
-                    "Tap a text box & enable Accessibility to auto-type",
-                    Toast.LENGTH_SHORT
-                ).show()
+            when (DictationAccessibilityService.insertText(text, activeTarget)) {
+                DictationAccessibilityService.InsertResult.INSERTED -> Unit
+                DictationAccessibilityService.InsertResult.PASSWORD_BLOCKED -> {
+                    Toast.makeText(
+                        this@FloatingMicService,
+                        "Blocked on password field for safety",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                DictationAccessibilityService.InsertResult.WINDOW_CHANGED -> {
+                    Toast.makeText(
+                        this@FloatingMicService,
+                        "App changed — text discarded for privacy",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    engine.stopListening()
+                }
+                else -> {
+                    Toast.makeText(
+                        this@FloatingMicService,
+                        "Tap a text box & enable Accessibility to auto-type",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
+            previewPill.visibility = View.GONE
+        }
+
+        override fun onEndOfTurn() {
             previewPill.visibility = View.GONE
         }
 
@@ -128,7 +152,6 @@ class FloatingMicService : Service() {
             y = 500
         }
 
-        // Draggable mic bubble: tap to toggle recording, drag to reposition
         var initialX = 0
         var initialY = 0
         var initialTouchX = 0f
@@ -173,8 +196,19 @@ class FloatingMicService : Service() {
         if (engine.isListening()) {
             engine.stopListening()
         } else {
+            // Lock dictation strictly to the currently focused non-password input window
+            val target = DictationAccessibilityService.captureTarget()
+            if (DictationAccessibilityService.isConnected() && target == null) {
+                Toast.makeText(
+                    this,
+                    "Tap a non-password text field first",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return
+            }
+            activeTarget = target
             val lang = DictationPrefs.getLanguage(this)
-            engine.startListening(lang, engineListener)
+            engine.startListening(lang, engineListener, autoStopOnEou = true)
         }
     }
 
@@ -216,6 +250,7 @@ class FloatingMicService : Service() {
             .setContentText("Offline floating mic active (100% on-device)")
             .setContentIntent(openIntent)
             .setOngoing(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
             .build()
     }

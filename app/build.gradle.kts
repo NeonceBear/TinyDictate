@@ -32,6 +32,15 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            val ksFile = System.getenv("KEYSTORE_PATH")
+            if (!ksFile.isNullOrBlank() && file(ksFile).exists()) {
+                signingConfig = signingConfigs.create("release") {
+                    storeFile = file(ksFile)
+                    storePassword = System.getenv("KEYSTORE_PASSWORD")
+                    keyAlias = System.getenv("KEY_ALIAS")
+                    keyPassword = System.getenv("KEY_PASSWORD")
+                }
+            }
         }
         debug {
             isMinifyEnabled = false
@@ -58,9 +67,9 @@ android {
         }
     }
 
-    // Do not double-compress already gzipped TinyASR model files in APK assets
+    // Keep uncompressed TinyASR model files uncompressed inside APK assets
     androidResources {
-        noCompress += listOf("gz", "tzf", "onnx")
+        noCompress += listOf("tzf", "onnx")
     }
 }
 

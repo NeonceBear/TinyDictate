@@ -58,6 +58,10 @@ class TinyRecognitionService : RecognitionService() {
                 listener.partialResults(bundle)
             }
 
+            override fun onEndOfTurn() {
+                listener.endOfSpeech()
+            }
+
             override fun onFinished(fullText: String) {
                 val finalOut = if (fullText.isNotEmpty()) fullText else accumulated.toString().trim()
                 val bundle = Bundle().apply {
