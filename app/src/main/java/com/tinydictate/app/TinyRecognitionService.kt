@@ -39,6 +39,7 @@ class TinyRecognitionService : RecognitionService() {
 
         engine.startListening(lang, object : TinyAsrEngine.Listener {
             override fun onPartial(text: String) {
+                if (activeCallback !== listener) return
                 val combined = buildCombined(text)
                 val bundle = Bundle().apply {
                     putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(combined))
@@ -47,6 +48,7 @@ class TinyRecognitionService : RecognitionService() {
             }
 
             override fun onCommit(text: String) {
+                if (activeCallback !== listener) return
                 if (accumulated.isNotEmpty()) accumulated.append(' ')
                 accumulated.append(text)
                 val bundle = Bundle().apply {
@@ -59,10 +61,12 @@ class TinyRecognitionService : RecognitionService() {
             }
 
             override fun onEndOfTurn() {
+                if (activeCallback !== listener) return
                 listener.endOfSpeech()
             }
 
             override fun onFinished(fullText: String) {
+                if (activeCallback !== listener) return
                 val finalOut = if (fullText.isNotEmpty()) fullText else accumulated.toString().trim()
                 val bundle = Bundle().apply {
                     putStringArrayList(
@@ -75,7 +79,13 @@ class TinyRecognitionService : RecognitionService() {
             }
 
             override fun onError(message: String) {
-                listener.error(SpeechRecognizer.ERROR_RECOGNIZER_BUSY)
+                if (activeCallback !== listener) return
+                val code = if (message.contains("mic", ignoreCase = true)) {
+                    SpeechRecognizer.ERROR_AUDIO
+                } else {
+                    SpeechRecognizer.ERROR_CLIENT
+                }
+                listener.error(code)
                 activeCallback = null
             }
         })

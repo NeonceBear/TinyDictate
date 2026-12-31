@@ -193,6 +193,14 @@ Java_com_tinydictate_app_TinyAsrNative_nativeSessionPush(
         return NULL;
     }
 
+    jsize arr_len = (*env)->GetArrayLength(env, jPcm);
+    if (count > arr_len) {
+        count = arr_len;
+    }
+    if (count <= 0) {
+        return NULL;
+    }
+
     jfloat *pcm = (*env)->GetFloatArrayElements(env, jPcm, NULL);
     if (pcm == NULL) {
         return NULL;

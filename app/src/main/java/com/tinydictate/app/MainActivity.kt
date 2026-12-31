@@ -43,9 +43,19 @@ class MainActivity : AppCompatActivity() {
         extractModelsIfNeeded()
     }
 
+    private var isTestMicActive = false
+
     override fun onResume() {
         super.onResume()
         refreshStatus()
+    }
+
+    override fun onDestroy() {
+        if (isTestMicActive) {
+            isTestMicActive = false
+            engine.stopListening()
+        }
+        super.onDestroy()
     }
 
     private fun setupLanguageSelector() {
@@ -142,14 +152,18 @@ class MainActivity : AppCompatActivity() {
             val lang = DictationPrefs.getLanguage(this)
             engine.startListening(lang, object : TinyAsrEngine.Listener {
                 override fun onStateChanged(recording: Boolean, lang: String) {
-                    binding.btnTestMic.text = if (recording) "Stop Test Mic" else "Test Offline Mic Here"
+                    isTestMicActive = recording
+                    if (!isDestroyed) {
+                        binding.btnTestMic.text = if (recording) "Stop Test Mic" else "Test Offline Mic Here"
+                    }
                 }
 
                 override fun onPartial(text: String) {
-                    binding.tvLivePartial.text = text
+                    if (!isDestroyed) binding.tvLivePartial.text = text
                 }
 
                 override fun onCommit(text: String) {
+                    if (isDestroyed) return
                     val existing = binding.etTestBox.text?.toString() ?: ""
                     val next = if (existing.isEmpty()) text else "$existing $text"
                     binding.etTestBox.setText(next)
@@ -158,7 +172,9 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onError(message: String) {
-                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                    if (!isDestroyed) {
+                        Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                    }
                 }
             })
         }
