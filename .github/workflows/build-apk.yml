@@ -11,6 +11,8 @@ jobs:
     env:
       NDK_VERSION: "27.2.12479018"
       CMAKE_VERSION: "3.22.1"
+      # Pinned Apache 2.0 commit of dkaraush/tinyasr (Dec 29, 2026)
+      TINYASR_COMMIT: "c2e03f26442ab2e4b9e14c3919a85eede2f86d84"
 
     steps:
       - name: Checkout repository
@@ -41,41 +43,61 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-cargo-${{ hashFiles('.github/workflows/build-apk.yml') }}
+          key: ${{ runner.os }}-cargo-${{ env.TINYASR_COMMIT }}
 
-      - name: Build libtinyasr.a for arm64-v8a
+      - name: Build libtinyasr.a & extract pinned models (gunzipped for aapt2)
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
         run: |
-          git clone --depth 1 https://github.com/dkaraush/tinyasr.git /tmp/tinyasr
+          git clone https://github.com/dkaraush/tinyasr.git /tmp/tinyasr
           cd /tmp/tinyasr
+          git checkout "${{ env.TINYASR_COMMIT }}"
+
           cargo ndk -t arm64-v8a build --release --features c-api
+
           mkdir -p "$GITHUB_WORKSPACE/app/src/main/cpp/include"
           mkdir -p "$GITHUB_WORKSPACE/app/src/main/cpp/prebuilt/arm64-v8a"
+          mkdir -p "$GITHUB_WORKSPACE/app/src/main/assets/models"
+
           cp include/tinyasr.h "$GITHUB_WORKSPACE/app/src/main/cpp/include/"
           cp target/aarch64-linux-android/release/libtinyasr.a "$GITHUB_WORKSPACE/app/src/main/cpp/prebuilt/arm64-v8a/"
 
-      - name: Download TinyASR offline model packs (English + Hindi + Silero VAD)
-        run: |
-          mkdir -p app/src/main/assets/models
-          curl -fL "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz" -o app/src/main/assets/models/en-ru-uk.tzf.gz
-          curl -fL "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/hi-mr-ur.tzf.gz" -o app/src/main/assets/models/hi-mr-ur.tzf.gz
-          curl -fL "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz" -o app/src/main/assets/models/silero_vad.onnx.gz
-          ls -lh app/src/main/assets/models/
+          # Decompress in CI so Android aapt2 never strips .gz extensions from assets
+          gunzip -c models/en-ru-uk.tzf.gz > "$GITHUB_WORKSPACE/app/src/main/assets/models/en-ru-uk.tzf"
+          gunzip -c models/hi-mr-ur.tzf.gz > "$GITHUB_WORKSPACE/app/src/main/assets/models/hi-mr-ur.tzf"
+          gunzip -c models/silero_vad.onnx.gz > "$GITHUB_WORKSPACE/app/src/main/assets/models/silero_vad.onnx"
+
+          ls -lh "$GITHUB_WORKSPACE/app/src/main/assets/models/"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
 
-      - name: Build Debug APK
+      - name: Build APK (Signed Release if secrets set, else Debug)
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.NDK_VERSION }}
-        run: gradle assembleDebug --stacktrace
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/release.keystore"
+            export KEYSTORE_PATH="$GITHUB_WORKSPACE/release.keystore"
+            gradle assembleRelease --stacktrace
+            mkdir -p "$GITHUB_WORKSPACE/dist"
+            cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/dist/TinyDictate-release.apk"
+          else
+            gradle assembleDebug --stacktrace
+            mkdir -p "$GITHUB_WORKSPACE/dist"
+            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/dist/TinyDictate-debug.apk"
+          fi
+          ls -lh "$GITHUB_WORKSPACE/dist/"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: TinyDictate-arm64-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: dist/*.apk
           if-no-files-found: error
