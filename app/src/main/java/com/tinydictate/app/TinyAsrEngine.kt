@@ -220,7 +220,7 @@ class TinyAsrEngine private constructor(private val appContext: Context) {
                 }
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "Failed to parse TinyASR JSON: $json", t)
+            Log.w(TAG, "Failed to parse TinyASR JSON event", t)
         }
     }
 

@@ -1,8 +1,6 @@
 package com.tinydictate.app
 
 import android.accessibilityservice.AccessibilityService
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
@@ -67,10 +65,7 @@ class DictationAccessibilityService : AccessibilityService() {
                 return true
             }
 
-            // Fallback: copy to clipboard and invoke ACTION_PASTE (helps WebViews / custom editors)
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("TinyDictate", toInsert))
-            return node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            return false
         } finally {
             @Suppress("DEPRECATION")
             node.recycle()
@@ -93,14 +88,8 @@ class DictationAccessibilityService : AccessibilityService() {
         fun isConnected(): Boolean = instance != null
 
         fun insertText(context: Context, text: String): Boolean {
-            val service = instance
-            if (service != null && service.insertTextAtCursor(text)) {
-                return true
-            }
-            // Safe fallback: put text on clipboard so the user never loses what they spoke
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("TinyDictate", text.trim()))
-            return false
+            val service = instance ?: return false
+            return service.insertTextAtCursor(text)
         }
     }
 }

@@ -51,7 +51,7 @@ class FloatingMicService : Service() {
             if (!inserted) {
                 Toast.makeText(
                     this@FloatingMicService,
-                    "Copied to clipboard (enable Accessibility to auto-type)",
+                    "Tap a text box & enable Accessibility to auto-type",
                     Toast.LENGTH_SHORT
                 ).show()
             }
